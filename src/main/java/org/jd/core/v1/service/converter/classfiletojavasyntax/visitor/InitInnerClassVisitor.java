@@ -249,10 +249,13 @@ public class InitInnerClassVisitor extends AbstractJavaSyntaxVisitor {
 
                     if ((typeDeclaration != null) && typeDeclaration.isClassDeclaration()) {
                         ClassFileBodyDeclaration cfbd = (ClassFileBodyDeclaration) typeDeclaration.getBodyDeclaration();
-                        String outerInternalTypeName = cfbd.getOuterBodyDeclaration().getInternalTypeName();
+                        ClassFileBodyDeclaration outerBodyDeclaration = cfbd.getOuterBodyDeclaration();
+                        // An inner class can be decompiled without its enclosing class (for example
+                        // when a single class file is opened): no outer body declaration is available.
+                        String outerInternalTypeName = (outerBodyDeclaration == null) ? null : outerBodyDeclaration.getInternalTypeName();
                         ObjectType objectType = (ObjectType)expression.getType();
 
-                        if (outerInternalTypeName.equals(objectType.getInternalName())) {
+                        if ((outerInternalTypeName != null) && outerInternalTypeName.equals(objectType.getInternalName())) {
                             Expression exp = (expression.getExpression() == null) ? expression : expression.getExpression();
                             expression.setExpression(new ObjectTypeReferenceExpression(exp.getLineNumber(), objectType.createType(null)));
                             expression.setName("this");
@@ -272,7 +275,10 @@ public class InitInnerClassVisitor extends AbstractJavaSyntaxVisitor {
             if (expression.isLocalVariableReferenceExpression()) {
                 if ((expression.getName() != null) && expression.getName().equals(outerTypeFieldName) && expression.getType().isObjectType()) {
                     ObjectType objectType = (ObjectType)expression.getType();
-                    if (bodyDeclaration.getOuterBodyDeclaration().getInternalTypeName().equals(objectType.getInternalName())) {
+                    ClassFileBodyDeclaration outerBodyDeclaration = bodyDeclaration.getOuterBodyDeclaration();
+
+                    // An inner class can be decompiled without its enclosing class.
+                    if ((outerBodyDeclaration != null) && outerBodyDeclaration.getInternalTypeName().equals(objectType.getInternalName())) {
                         return new FieldReferenceExpression(objectType, new ObjectTypeReferenceExpression(expression.getLineNumber(), objectType.createType(null)), objectType.getInternalName(), "this", objectType.getDescriptor());
                     }
                 }

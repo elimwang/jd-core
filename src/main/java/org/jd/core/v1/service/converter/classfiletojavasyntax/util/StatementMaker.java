@@ -25,6 +25,7 @@ import org.jd.core.v1.service.converter.classfiletojavasyntax.model.javasyntax.d
 import org.jd.core.v1.service.converter.classfiletojavasyntax.model.javasyntax.declaration.ClassFileConstructorOrMethodDeclaration;
 import org.jd.core.v1.service.converter.classfiletojavasyntax.model.javasyntax.declaration.ClassFileFieldDeclaration;
 import org.jd.core.v1.service.converter.classfiletojavasyntax.model.javasyntax.expression.ClassFileLocalVariableReferenceExpression;
+import org.jd.core.v1.service.converter.classfiletojavasyntax.model.javasyntax.expression.ClassFileSwitchBootstrapsExpression;
 import org.jd.core.v1.service.converter.classfiletojavasyntax.model.javasyntax.statement.ClassFileBreakContinueStatement;
 import org.jd.core.v1.service.converter.classfiletojavasyntax.model.javasyntax.statement.ClassFileTryStatement;
 import org.jd.core.v1.service.converter.classfiletojavasyntax.model.localvariable.AbstractLocalVariable;
@@ -52,6 +53,7 @@ public class StatementMaker {
     protected int majorVersion;
     protected String internalTypeName;
     protected ClassFileBodyDeclaration bodyDeclaration;
+    protected Type returnedType;
     protected DefaultStack<Expression> stack = new DefaultStack<>();
     protected RemoveFinallyStatementsVisitor removeFinallyStatementsVisitor;
     protected RemoveBinaryOpReturnStatementsVisitor removeBinaryOpReturnStatementsVisitor;
@@ -60,6 +62,8 @@ public class StatementMaker {
     protected MemberVisitor memberVisitor = new MemberVisitor();
     protected boolean removeFinallyStatementsFlag = false;
     protected boolean mergeTryWithResourcesStatementFlag = false;
+    // Number of synthetic local variables created to rebuild Java 14+ switch expressions
+    protected int switchVariableCount = 0;
 
     public StatementMaker(TypeMaker typeMaker, LocalVariableMaker localVariableMaker, ClassFileConstructorOrMethodDeclaration comd) {
         ClassFile classFile = comd.getClassFile();
@@ -70,6 +74,7 @@ public class StatementMaker {
         this.majorVersion = classFile.getMajorVersion();
         this.internalTypeName = classFile.getInternalTypeName();
         this.bodyDeclaration = comd.getBodyDeclaration();
+        this.returnedType = comd.getReturnedType();
         this.byteCodeParser = new ByteCodeParser(typeMaker, localVariableMaker, classFile, this.bodyDeclaration, comd);
         this.removeFinallyStatementsVisitor = new RemoveFinallyStatementsVisitor(localVariableMaker);
         this.removeBinaryOpReturnStatementsVisitor = new RemoveBinaryOpReturnStatementsVisitor(localVariableMaker);
@@ -127,7 +132,12 @@ public class StatementMaker {
      * @param statements List to populate
      */
     @SuppressWarnings("unchecked")
+    protected int dbgBlock = -1;
+    protected int dbgStack = -1;
+
     protected void makeStatements(WatchDog watchdog, BasicBlock basicBlock, Statements statements, Statements jumps) {
+        dbgBlock = basicBlock.getIndex();
+        dbgStack = stack.size();
         Statements subStatements, elseStatements;
         Expression condition, exp1, exp2;
 
@@ -342,6 +352,18 @@ public class StatementMaker {
 
         switchCases.sort(SWITCH_CASE_COMPARATOR);
 
+        // Java 14+ switch expressions: every branch leaves its result on the stack and jumps to a
+        // common block which returns or stores it (javac has no 'switch expression' bytecode).
+        // JD-Core walks the basic blocks with a single stack, so only the value of the last branch
+        // would reach the common block. Each branch value is stored in a synthetic local variable
+        // and that variable is pushed for the common block, producing:
+        //     int j;
+        //     switch (x) { case 1: j = 10; break; ... }
+        //     return j;
+        boolean switchExpression = (majorVersion >= 58) && (basicBlock.getNext() != null);
+        List<Statements> caseStatements = new ArrayList<>(switchCases.size());
+        List<Expression> caseValues = new ArrayList<>(switchCases.size());
+
         for (int i=0, len=switchCases.size(); i<len; i++) {
             SwitchCase sc = switchCases.get(i);
             BasicBlock bb = sc.getBasicBlock();
@@ -356,6 +378,28 @@ public class StatementMaker {
             stack.copy(localStack);
             makeStatements(watchdog, bb, subStatements, jumps);
             replacePreOperatorWithPostOperator(subStatements);
+
+            if (switchExpression) {
+                if ((stack.size() == localStack.size() + 1) && (stack.peek().getType() != null)) {
+                    Expression value = stack.pop();
+                    caseStatements.add(subStatements);
+                    caseValues.add(value);
+                } else if (terminates(subStatements)) {
+                    // The branch returns or throws by itself ('default -> throw new MatchException'):
+                    // it does not contribute a value to the common block
+                    caseStatements.add(subStatements);
+                    caseValues.add(null);
+                } else {
+                    switchExpression = false;
+                    caseStatements.add(subStatements);
+                    caseValues.add(null);
+                }
+            } else {
+                // Plain 'switch' statement: the branches are still recorded, they are needed to
+                // rewrite a pattern matching switch as a chain of 'instanceof' tests
+                caseStatements.add(subStatements);
+                caseValues.add(null);
+            }
 
             if (sc.isDefaultCase()) {
                 blocks.add(new SwitchStatement.LabelBlock(SwitchStatement.DEFAULT_LABEL, subStatements));
@@ -374,6 +418,55 @@ public class StatementMaker {
             }
         }
 
+        if (condition instanceof ClassFileSwitchBootstrapsExpression) {
+            // Java 21 pattern matching for 'switch': the 'switch' is built on the index returned by
+            // 'java.lang.runtime.SwitchBootstraps', so it is rebuilt as an 'instanceof' chain
+            if (rewritePatternMatchingSwitch(statements, switchStatement, (ClassFileSwitchBootstrapsExpression) condition, caseStatements, caseValues)) {
+                // Every branch returns or throws: the common block is not reachable anymore
+                return;
+            }
+        }
+
+        if (switchExpression) {
+            // Replace the values left on the stack by assignments to a synthetic local variable
+            AttributeCode attributeCode = basicBlock.getControlFlowGraph().getMethod().<AttributeCode>getAttribute("Code");
+            int index = attributeCode.getMaxLocals() + switchVariableCount++;
+            Type valueType = getSwitchExpressionValueType(basicBlock, caseValues);
+            AbstractLocalVariable localVariable = localVariableMaker.getLocalVariableInAssignment(typeBounds, index, basicBlock.getFromOffset(), valueType);
+
+            // 'AbstractLocalVariable' considers that a variable created with offset 0 is already
+            // declared (it is the case for local variables initialized at the beginning of a method)
+            localVariable.setDeclared(false);
+
+            for (int i = 0, len = caseStatements.size(); i < len; i++) {
+                Expression value = caseValues.get(i);
+                Statements caseStatement = caseStatements.get(i);
+
+                if (value == null) {
+                    // Branch already terminates with a 'return' or a 'throw' statement
+                    continue;
+                }
+
+                ExpressionStatement assignment = byteCodeParser.createStoreStatement(value.getLineNumber(), basicBlock.getFromOffset(), localVariable, value);
+                // Insert before the 'break' added by the switch parsing, then make sure the branch
+                // ends with a 'break' so that cases do not fall through into each other.
+                int position = caseStatement.size();
+
+                if ((position > 0) && caseStatement.getLast().isBreakStatement()) {
+                    position--;
+                }
+
+                caseStatement.add(position, assignment);
+
+                if (caseStatement.isEmpty() || !caseStatement.getLast().isBreakStatement()) {
+                    caseStatement.add(BreakStatement.BREAK);
+                }
+            }
+
+            // Value consumed by the common block (return, assignment, ...)
+            stack.push(new ClassFileLocalVariableReferenceExpression(basicBlock.getFirstLineNumber(), basicBlock.getFromOffset(), localVariable));
+        }
+
         int size = statements.size();
 
         if ((size > 3) && condition.isLocalVariableReferenceExpression() && statements.get(size-2).isSwitchStatement()) {
@@ -385,6 +478,356 @@ public class StatementMaker {
         }
 
         makeStatements(watchdog, basicBlock.getNext(), statements, jumps);
+    }
+
+    /**
+     * Rewrite a Java 21 pattern matching 'switch' as an equivalent chain of 'instanceof' tests.
+     * <p>
+     * 'SwitchBootstraps.typeSwitch(selector, restartIndex)' returns the index of the first case type
+     * matched by the selector (-1 when the selector is 'null'), so the code generated by javac
+     * <pre>
+     *     switch (SwitchBootstraps.typeSwitch(o, 0)) { case 0: ...; case 1: ...; default: ...; }
+     * </pre>
+     * is rewritten as
+     * <pre>
+     *     if (o == null) { ... } else if (o instanceof Type0) { ... } else { ... }
+     * </pre>
+     * When the switch contains guarded patterns ('when' clauses), javac restarts the matching from
+     * an index stored in a local variable: the tests are then prefixed by 'restartIndex &lt;= index'.
+     * <p>
+     * When the rewritten branches all return or throw by themselves (the usual case: javac ends
+     * every branch of a pattern matching switch expression with a 'goto' to the common return
+     * block), the common block is not reachable anymore and <code>true</code> is returned so that
+     * the caller can skip it.
+     */
+    protected boolean rewritePatternMatchingSwitch(Statements statements, SwitchStatement switchStatement,
+            ClassFileSwitchBootstrapsExpression bootstraps, List<Statements> caseStatements, List<Expression> caseValues) {
+        List<SwitchStatement.Block> blocks = switchStatement.getBlocks();
+        Expression selector = bootstraps.getSelector();
+        Expression restartIndex = bootstraps.getRestartIndex();
+        List<Type> caseTypes = bootstraps.getCaseTypes();
+        List<String> enumerationConstants = bootstraps.getEnumerationConstants();
+        Type enumerationType = bootstraps.getEnumerationType();
+        boolean enumeration = (enumerationType != null);
+        int caseCount = enumeration ? enumerationConstants.size() : ((caseTypes == null) ? 0 : caseTypes.size());
+
+        if ((selector == null) || (caseCount == 0) || (blocks == null) || blocks.isEmpty() || statements.isEmpty() || !statements.getLast().isSwitchStatement()) {
+            return false;
+        }
+
+        int lineNumber = switchStatement.getCondition().getLineNumber();
+        // A guarded pattern ('when' clause) makes javac restart the matching from an index stored in
+        // a local variable: the tests are then prefixed by 'restartIndex <= caseIndex'
+        boolean guarded = false;
+
+        if (restartIndex instanceof ClassFileLocalVariableReferenceExpression) {
+            LocalVariableAssignmentSearcher searcher = new LocalVariableAssignmentSearcher(((ClassFileLocalVariableReferenceExpression) restartIndex).getLocalVariable());
+
+            switchStatement.accept(searcher);
+            guarded = searcher.isFound();
+        }
+
+        int size = blocks.size();
+        Expression[] conditions = new Expression[size];
+        // 'null' when the branch does not produce a value (it returns or throws by itself)
+        Expression[] values = new Expression[size];
+        boolean allTerminate = true;
+
+        // First pass: validate the whole switch, a partial rewrite would drop branches
+        for (int i = 0; i < size; i++) {
+            SwitchStatement.Block block = blocks.get(i);
+
+            if (!(block instanceof SwitchStatement.LabelBlock)) {
+                return false;
+            }
+
+            SwitchStatement.Label label = ((SwitchStatement.LabelBlock) block).getLabel();
+            BaseStatement body = block.getStatements();
+
+            values[i] = getCaseValue(caseStatements, caseValues, body);
+
+            if ((values[i] == null) && !terminates(body)) {
+                allTerminate = false;
+            }
+
+            if (label == SwitchStatement.DEFAULT_LABEL) {
+                // The 'default' branch is turned into the last 'else' of the chain (second pass)
+                continue;
+            }
+
+            if (!(label instanceof SwitchStatement.ExpressionLabel)) {
+                return false;
+            }
+
+            Expression labelExpression = ((SwitchStatement.ExpressionLabel) label).getExpression();
+
+            if (!labelExpression.isIntegerConstantExpression()) {
+                return false;
+            }
+
+            int index = ((IntegerConstantExpression) labelExpression).getIntegerValue();
+
+            if (index == -1) {
+                // 'case null'
+                conditions[i] = new BinaryOperatorExpression(lineNumber, PrimitiveType.TYPE_BOOLEAN, selector, "==", new NullExpression(lineNumber, selector.getType()), 8);
+            } else if ((index >= 0) && (index < caseCount)) {
+                if (enumeration) {
+                    String name = enumerationConstants.get(index);
+
+                    conditions[i] = new BinaryOperatorExpression(lineNumber, PrimitiveType.TYPE_BOOLEAN, selector, "==",
+                        new FieldReferenceExpression(enumerationType, new ObjectTypeReferenceExpression(lineNumber, (ObjectType) enumerationType),
+                            enumerationType.getInternalName(), name, "L" + enumerationType.getInternalName() + ";"), 8);
+                } else {
+                    conditions[i] = new InstanceOfExpression(lineNumber, selector, caseTypes.get(index));
+                }
+
+                if (guarded) {
+                    conditions[i] = new BinaryOperatorExpression(lineNumber, PrimitiveType.TYPE_BOOLEAN,
+                        new BinaryOperatorExpression(lineNumber, PrimitiveType.TYPE_INT, restartIndex, "<=", new IntegerConstantExpression(PrimitiveType.TYPE_INT, index), 10),
+                        "&&", conditions[i], 13);
+                }
+            } else {
+                return false;
+            }
+        }
+
+        // Second pass: build the 'if' chain. javac usually puts the 'default' branch first in the
+        // block list, but it must become the last 'else', so it is used as the initial value of the
+        // chain and the other branches are prepended to it, from the last one to the first one.
+        int defaultIndex = -1;
+
+        for (int i = 0; i < size; i++) {
+            if (conditions[i] == null) {
+                defaultIndex = i;
+            }
+        }
+
+        BaseStatement chain = (defaultIndex == -1) ? null : getBranchBody(blocks.get(defaultIndex), values[defaultIndex]);
+
+        for (int i = size - 1; i >= 0; i--) {
+            if (i != defaultIndex) {
+                chain = new IfElseStatement(conditions[i], getBranchBody(blocks.get(i), values[i]), chain);
+            }
+        }
+
+        if (!(chain instanceof Statement)) {
+            return false;
+        }
+
+        statements.set(statements.size() - 1, (Statement) chain);
+
+        if (!guarded) {
+            // The restart index is only used by the bootstrap method call: its initialization is
+            // now dead code
+            removeRestartIndexInitialization(statements, restartIndex);
+        }
+
+        if (allTerminate) {
+            // Every branch returns or throws: the common block and everything after it is
+            // unreachable, and walking it would trip over the exception handlers of the method
+            return true;
+        }
+
+        return false;
+    }
+
+    /** Builds the statements of a 'switch' branch rewritten as an 'if' branch */
+    protected BaseStatement getBranchBody(SwitchStatement.Block block, Expression value) {
+        BaseStatement body = removeTrailingBreak(block.getStatements());
+
+        return (value == null) ? body : addReturnStatement(body, value);
+    }
+
+    /**
+     * Removes the initialization of the 'restart' index of a pattern matching switch
+     * ({@code int restart = 0;} generated by javac before the bootstrap method call).
+     */
+    protected void removeRestartIndexInitialization(Statements statements, Expression restartIndex) {
+        if (!(restartIndex instanceof ClassFileLocalVariableReferenceExpression)) {
+            return;
+        }
+
+        AbstractLocalVariable localVariable = ((ClassFileLocalVariableReferenceExpression) restartIndex).getLocalVariable();
+
+        for (int i = statements.size() - 1; i >= 0; i--) {
+            Expression expression = statements.get(i).getExpression();
+
+            if (expression.isBinaryOperatorExpression() && "=".equals(((BinaryOperatorExpression) expression).getOperator())) {
+                Expression leftExpression = ((BinaryOperatorExpression) expression).getLeftExpression();
+
+                if ((leftExpression instanceof ClassFileLocalVariableReferenceExpression) &&
+                        (((ClassFileLocalVariableReferenceExpression) leftExpression).getLocalVariable() == localVariable)) {
+                    statements.remove(i);
+                    // The variable is not referenced anymore: drop its declaration too
+                    localVariableMaker.removeLocalVariable(localVariable);
+                    return;
+                }
+            }
+        }
+    }
+
+    /** Returns the value produced by a 'switch' branch, or <code>null</code> if it does not produce any */
+    protected static Expression getCaseValue(List<Statements> caseStatements, List<Expression> caseValues, BaseStatement body) {
+        if ((caseStatements == null) || (caseValues == null)) {
+            return null;
+        }
+
+        for (int i = 0, len = caseStatements.size(); i < len; i++) {
+            if (caseStatements.get(i) == body) {
+                return (i < caseValues.size()) ? caseValues.get(i) : null;
+            }
+        }
+
+        return null;
+    }
+
+    /** Appends a 'return' statement to the statements of a branch rewritten as an 'if' branch */
+    protected static BaseStatement addReturnStatement(BaseStatement body, Expression value) {
+        Statements returnStatements;
+
+        if (body instanceof Statements) {
+            returnStatements = (Statements) body;
+        } else {
+            returnStatements = new Statements();
+
+            if (body != null) {
+                returnStatements.add((Statement) body);
+            }
+        }
+
+        int lineNumber = value.getLineNumber();
+
+        if (lineNumber < 0) {
+            lineNumber = UNKNOWN_LINE_NUMBER;
+        }
+
+        returnStatements.add(new ReturnExpressionStatement(lineNumber, value));
+
+        return returnStatements;
+    }
+
+    /** Search an assignment of a given local variable ('restart' index of a pattern matching switch) */
+    protected static class LocalVariableAssignmentSearcher extends AbstractJavaSyntaxVisitor {
+        protected final AbstractLocalVariable localVariable;
+        protected boolean found;
+
+        public LocalVariableAssignmentSearcher(AbstractLocalVariable localVariable) {
+            this.localVariable = localVariable;
+        }
+
+        public boolean isFound() {
+            return found;
+        }
+
+        @Override
+        public void visit(ExpressionStatement statement) {
+            Expression expression = statement.getExpression();
+
+            if (expression.isBinaryOperatorExpression() && "=".equals(((BinaryOperatorExpression) expression).getOperator())) {
+                Expression leftExpression = ((BinaryOperatorExpression) expression).getLeftExpression();
+
+                if ((leftExpression instanceof ClassFileLocalVariableReferenceExpression) &&
+                        (((ClassFileLocalVariableReferenceExpression) leftExpression).getLocalVariable() == localVariable)) {
+                    found = true;
+                }
+            }
+        }
+    }
+
+    /** Returns true when the statements end with a 'return' or a 'throw' statement */
+    protected static boolean terminates(BaseStatement statement) {
+        return (statement instanceof Statements) && terminates((Statements) statement);
+    }
+
+    /** Returns true when the statements end with a 'return' or a 'throw' statement */
+    protected static boolean terminates(Statements statements) {
+        if (statements.isEmpty()) {
+            return false;
+        }
+
+        Statement last = statements.getLast();
+
+        return last.isReturnStatement() || last.isReturnExpressionStatement() || last.isThrowStatement();
+    }
+
+    /** Remove the 'break' statements added by the switch parsing, they are invalid in an 'if' */
+    protected BaseStatement removeTrailingBreak(BaseStatement statement) {
+        if (statement instanceof Statements) {
+            Statements subStatements = (Statements) statement;
+
+            while (!subStatements.isEmpty() && (subStatements.getLast() instanceof BreakStatement)) {
+                subStatements.removeLast();
+            }
+        }
+
+        return statement;
+    }
+
+    /**
+     * Compute the type of the synthetic local variable which stores the value of a Java 14+ switch
+     * expression. The values pushed by the branches only have an inferred type ('int' constants are
+     * typed 'maybe_boolean', 'maybe_byte'...), so the type is deduced from all the branches, then
+     * from the method return type when the value is directly returned.
+     */
+
+    protected Type getSwitchExpressionValueType(BasicBlock basicBlock, List<Expression> values) {
+        Type type = null;
+
+        for (int i = 0, len = values.size(); i < len; i++) {
+            if (values.get(i) == null) {
+                // Branch that returns or throws by itself
+                continue;
+            }
+
+            Type valueType = values.get(i).getType();
+
+            if (valueType != null) {
+                type = (type == null) ? valueType : mergeSwitchExpressionType(type, valueType);
+            }
+        }
+
+        if (type == null) {
+            return ObjectType.TYPE_OBJECT;
+        }
+
+        BasicBlock next = basicBlock.getNext();
+
+        if ((next != null) && next.matchType(TYPE_RETURN_VALUE) && (returnedType != null) && (returnedType.isPrimitiveType() == type.isPrimitiveType())) {
+            // 'return switch (...) { case 1 -> 1; ... }' : the method signature is more accurate
+            // than the type inferred from the values (int, boolean, List<String>...)
+            return returnedType;
+        }
+
+        if (type.isPrimitiveType() && (type.getDimension() == 0)) {
+            // Replace 'maybe_byte', 'maybe_boolean'... by 'int'
+            PrimitiveType primitiveType = PrimitiveTypeUtil.getPrimitiveTypeFromFlags(((PrimitiveType) type).getFlags() & PrimitiveType.FLAG_INT);
+
+            if (primitiveType != null) {
+                return primitiveType;
+            }
+        }
+
+        return type;
+    }
+
+    protected static Type mergeSwitchExpressionType(Type type1, Type type2) {
+        if (type1.equals(type2)) {
+            return type1;
+        }
+
+        if (type1.isPrimitiveType() && type2.isPrimitiveType()) {
+            PrimitiveType primitiveType = PrimitiveTypeUtil.getPrimitiveTypeFromFlags(((PrimitiveType) type1).getFlags() & ((PrimitiveType) type2).getFlags());
+
+            return (primitiveType == null) ? PrimitiveType.TYPE_INT : primitiveType;
+        }
+
+        int dimension = Math.max(type1.getDimension(), type2.getDimension());
+
+        if (type1.isObjectType() && type2.isObjectType() && (type1.getDimension() == type2.getDimension()) && type1.getInternalName().equals(type2.getInternalName())) {
+            return type1;
+        }
+
+        return ObjectType.TYPE_OBJECT.createType(dimension);
     }
 
     @SuppressWarnings("unchecked")
@@ -480,6 +923,15 @@ public class StatementMaker {
             }
         }
 
+        if (tryStatements.isEmpty() && (stack.size() == assertStackSize + 1)) {
+            // The 'try' region only evaluates an expression that leaves a value on the stack: javac
+            // generates this shape to convert the exception of a record component accessor into a
+            // 'MatchException' ('case Point(int x, int y) -> ...'). Java has no syntax for a 'try'
+            // around an expression, so the 'try'/'catch' is dropped and the value is kept.
+            makeStatements(watchdog, basicBlock.getNext(), statements, jumps);
+            return;
+        }
+
         // 'try', 'try-with-resources' or 'synchronized' ?
         Statement statement = null;
 
@@ -572,12 +1024,49 @@ public class StatementMaker {
             Expression cond = stack.pop();
             DefaultStack<Expression> backup = new DefaultStack<Expression>(stack);
             Statements subStatements = makeSubStatements(watchdog, basicBlock.getSub1(), statements, jumps);
+            Expression value = null;
+
+            if (stack.size() == backup.size() + 1) {
+                // The 'then' branch left a value on the stack: 'condition ? value : ...'
+                value = stack.peek();
+            }
+
             if (stack.size() != backup.size()) {
                 stack.copy(backup);
             }
-            statements.add(new IfStatement(cond, subStatements));
+
+            BasicBlock next = basicBlock.getNext();
+            // The value pushed by the 'then' branch is consumed by a 'return' statement when the
+            // 'else' branch (or the block targeted by the 'then' branch when there is no 'else')
+            // ends with 'return'
+            boolean consumedByReturn = returnsValue(next) ||
+                (((next == null) || next.matchType(TYPE_END)) && (basicBlock.getSub1() != null) && returnsValue(basicBlock.getSub1().getNext()));
+
+            if ((value != null) && (value.getType() != null) && subStatements.isEmpty() && consumedByReturn && returnsAValue()) {
+                // The 'then' branch only pushes a value that is consumed by the 'return' statement
+                // built from the 'else' branch. Emit it as a 'return' instead of dropping it; javac
+                // produces this shape for pattern matching for 'instanceof' combined with '&&'
+                // (Java 16+), ie 'return o instanceof Integer i && i > 0;'.
+                Statements returnStatements = new Statements();
+
+                returnStatements.add(new ReturnExpressionStatement(value.getLineNumber(), value));
+                statements.add(new IfStatement(cond, returnStatements));
+            } else {
+                statements.add(new IfStatement(cond, subStatements));
+            }
+
             int index = statements.size();
-            makeStatements(watchdog, basicBlock.getNext(), statements, jumps);
+
+            makeStatements(watchdog, next, statements, jumps);
+
+            if ((statements.size() == index) && (stack.size() == backup.size() + 1) && endsWithReturn(next) && returnsAValue()) {
+                // The 'else' branch only pushes a value that is consumed by the 'return' statement
+                // following the 'if' ('if (...) { ... } return value;'): the value used to be
+                // dropped, which removed the 'return' of the 'else' path.
+                Expression elseValue = stack.pop();
+
+                statements.add(new ReturnExpressionStatement(elseValue.getLineNumber(), elseValue));
+            }
 
             if ((subStatements.size() == 1) &&
                     (index+1 == statements.size()) &&
@@ -596,6 +1085,38 @@ public class StatementMaker {
                 }
             }
         }
+    }
+
+    /** Returns true when the current method (or lambda body) returns a value */
+    protected boolean returnsAValue() {
+        return (returnedType != null) && !returnedType.equals(PrimitiveType.TYPE_VOID);
+    }
+
+    /** Returns true when the block is immediately followed by a 'return' statement */
+    protected boolean endsWithReturn(BasicBlock basicBlock) {
+        return (basicBlock != null) && (basicBlock.getNext() != null) && basicBlock.getNext().matchType(TYPE_RETURN_VALUE);
+    }
+
+    /**
+     * Returns true when the value left on the stack by the 'then' branch of an 'if' statement is
+     * consumed by a 'return' statement reachable from the 'else' branch.
+     */
+    protected boolean returnsValue(BasicBlock basicBlock) {
+        BasicBlock bb = basicBlock;
+
+        for (int i = 0; (bb != null) && (i < 4); i++) {
+            if (bb.matchType(TYPE_RETURN_VALUE)) {
+                return true;
+            }
+
+            if (!bb.matchType(TYPE_STATEMENTS) || (bb.getPredecessors().size() != 1)) {
+                return false;
+            }
+
+            bb = bb.getNext();
+        }
+
+        return false;
     }
 
     @SuppressWarnings("unchecked")

@@ -11,17 +11,60 @@ JD-Core is a JAVA decompiler written in JAVA.
 
 ## Description
 JD-Core is a standalone JAVA library containing the JAVA decompiler of
-"Java Decompiler project". It support Java 1.1.8 to Java 12.0,
-including Lambda expressions, method references and default methods.
+"Java Decompiler project". It supports class files from Java 1.1 up to Java 25,
+including Lambda expressions, method references, default methods, module declarations
+(Java 9), `invokedynamic` string concatenation (Java 9), switch expressions (Java 14),
+`instanceof` patterns (Java 16) and pattern matching for `switch` (Java 21).
 JD-Core is the engine of JD-GUI.
 
+Switch expressions have no dedicated byte code: `javac` pushes the value of each branch and
+jumps to a common block. JD-Core stores the value of every branch in a synthetic local variable,
+so the generated source is the equivalent `switch` statement followed by a `return`/assignment
+of that variable (not the `switch (...) { case 1 -> ... }` form).
+
+Pattern matching for `switch` (Java 21, `java.lang.runtime.SwitchBootstraps`) is expanded: the
+`typeSwitch` / `enumSwitch` call sites are decoded back to a chain of `instanceof` (resp. `==`)
+tests, and the branches keep their value:
+
+```java
+// case null -> "null"; case String s -> "s:" + s; default -> "other";
+if (object == null) {
+    return "null";
+} else if (object instanceof String) {
+    s = (String)object;
+    return "s:" + s;
+} else {
+    return "other";
+}
+```
+
+Known limitations: records (Java 16) are decompiled as their desugared form, `permits` clauses are
+ignored, and a `switch` branch protected by a guard (`case String s when s.isEmpty()`) is displayed
+as a byte code listing: `javac` then compiles the matching as a loop which restarts the
+`typeSwitch` call, and the resulting control flow graph cannot be mapped back to a pattern.
+
+Nested `switch` declarations are mapped back to their source form, including a `default` branch
+which ends with a `break` and shares its successor with the other branches:
+
+```java
+switch (a) {
+  case 1:
+    switch (b) { case 2: r = 20; break; default: r = 21; }
+    break;
+  default:
+    r = a + b;
+}
+```
+
 ## How to build JD-Core ?
+A JDK **8 or more** is required, the Gradle wrapper downloads Gradle 8.10.2 automatically:
 ```
 > git clone https://github.com/java-decompiler/jd-core.git
 > cd jd-core
 > ./gradlew build
 ```
-generate _"build/libs/jd-core-x.y.z.jar"_
+generate _"build/libs/jd-core-x.y.z.jar"_, published to the local Maven repository with
+`./gradlew publishToMavenLocal` (jcenter/bintray no longer exist).
 
 ## How to use JD-Core ?
 

@@ -1086,6 +1086,18 @@ public class ByteCodeParser {
         stack.push(new ClassFileLocalVariableReferenceExpression(lineNumber, offset, localVariable));
     }
 
+    /**
+     * Create a 'localVariable = value' assignment. Same as the 'store' byte code processing, but
+     * usable after the byte code has been parsed (see the Java 14+ switch expression rebuild).
+     */
+    public ExpressionStatement createStoreStatement(int lineNumber, int offset, AbstractLocalVariable localVariable, Expression valueRef) {
+        ClassFileLocalVariableReferenceExpression vre = new ClassFileLocalVariableReferenceExpression(lineNumber, offset, localVariable);
+
+        typeParametersToTypeArgumentsBinder.bindParameterTypesWithArgumentTypes(vre.getType(), valueRef);
+
+        return new ExpressionStatement(new BinaryOperatorExpression(lineNumber, vre.getType(), vre, "=", valueRef, 16));
+    }
+
     @SuppressWarnings("unchecked")
     private void parseSTORE(Statements statements, DefaultStack<Expression> stack, int lineNumber, int offset, AbstractLocalVariable localVariable, Expression valueRef) {
         ClassFileLocalVariableReferenceExpression vre = new ClassFileLocalVariableReferenceExpression(lineNumber, offset, localVariable);
@@ -1300,6 +1312,19 @@ public class ByteCodeParser {
             return;
         }
 
+        if ("typeSwitch".equals(indyMethodName) || "enumSwitch".equals(indyMethodName)) {
+            // Java 21 pattern matching for 'switch': the bootstrap method returns the index of the
+            // first case type matched by the selector, so its static arguments are 'Class' constants
+            // (and not the 'MethodType' used by the lambda metafactory)
+            Type selectorType = ((indyMethodTypes.parameterTypes == null) || (indyMethodTypes.parameterTypes.size() == 0)) ? null : indyMethodTypes.parameterTypes.getFirst();
+            ClassFileSwitchBootstrapsExpression switchBootstraps = createSwitchBootstrapsExpression(constants, lineNumber, indyMethodName, indyParameters, bootstrapMethod, selectorType);
+
+            if (switchBootstraps != null) {
+                stack.push(switchBootstraps);
+                return;
+            }
+        }
+
         ConstantMethodType cmt0 = constants.getConstant(bootstrapArguments[0]);
         String descriptor0 = constants.getConstantUtf8(cmt0.getDescriptorIndex());
         TypeMaker.MethodTypes methodTypes0 = typeMaker.makeMethodTypes(descriptor0);
@@ -1339,6 +1364,72 @@ public class ByteCodeParser {
 
         // Create method reference
         stack.push(new MethodReferenceExpression(lineNumber, indyMethodTypes.returnedType, (Expression)indyParameters, typeName, name1, descriptor1));
+    }
+
+    /**
+     * Build the carrier of a 'java.lang.runtime.SwitchBootstraps.typeSwitch' or 'enumSwitch' call:
+     * the case types are the 'Class' constants of the bootstrap arguments (the constant names for
+     * an enumeration switch). Returns null when the bootstrap method is not the expected one.
+     */
+    protected ClassFileSwitchBootstrapsExpression createSwitchBootstrapsExpression(ConstantPool constants, int lineNumber, String indyMethodName, BaseExpression parameters, BootstrapMethod bootstrapMethod, Type selectorType) {
+        Constant bootstrapMethodHandle = constants.getConstant(bootstrapMethod.getBootstrapMethodRef());
+
+        if (!(bootstrapMethodHandle instanceof ConstantMethodHandle)) {
+            return null;
+        }
+
+        ConstantMemberRef bootstrapMethodRef = constants.getConstant(((ConstantMethodHandle) bootstrapMethodHandle).getReferenceIndex());
+
+        if (!"java/lang/runtime/SwitchBootstraps".equals(constants.getConstantTypeName(bootstrapMethodRef.getClassIndex()))) {
+            return null;
+        }
+
+        int[] bootstrapArguments = bootstrapMethod.getBootstrapArguments();
+
+        if (bootstrapArguments.length == 0) {
+            return null;
+        }
+
+
+        if ("enumSwitch".equals(indyMethodName)) {
+            // 'enumSwitch' has no 'Class' static argument: the enumeration type is the type of the
+            // selector, and all the static arguments are the names of the matched constants
+            if ((selectorType == null) || !selectorType.isObjectType()) {
+                return null;
+            }
+
+            List<String> enumerationConstants = new ArrayList<>(bootstrapArguments.length);
+
+            for (int i = 0; i < bootstrapArguments.length; i++) {
+                String name = constants.getConstantString(bootstrapArguments[i]);
+
+                if (name == null) {
+                    return null;
+                }
+
+                enumerationConstants.add(name);
+            }
+
+            Type enumerationType = selectorType;
+
+            return new ClassFileSwitchBootstrapsExpression(lineNumber, PrimitiveType.TYPE_INT, parameters, null, enumerationType, enumerationConstants);
+        }
+
+        List<Type> caseTypes = new ArrayList<>(bootstrapArguments.length);
+
+        for (int i = 0; i < bootstrapArguments.length; i++) {
+            String internalTypeName = constants.getConstantTypeName(bootstrapArguments[i]);
+
+            if (internalTypeName == null) {
+                return null;
+            }
+
+            // A class constant is either an internal type name ('java/lang/String') or a
+            // descriptor when the case type is an array ('[I', '[Ljava/lang/String;')
+            caseTypes.add(typeMaker.makeFromDescriptorOrInternalTypeName(internalTypeName));
+        }
+
+        return new ClassFileSwitchBootstrapsExpression(lineNumber, PrimitiveType.TYPE_INT, parameters, caseTypes, null, null);
     }
 
     private List<String> prepareLambdaParameterNames(BaseFormalParameter formalParameters, int parameterCount) {

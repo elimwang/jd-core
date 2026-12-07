@@ -60,9 +60,16 @@ public class ClassFileDeserializer {
 
             for (InnerClass ic : aic.getInnerClasses()) {
                 String innerTypeName = ic.getInnerTypeName();
+                String outerTypeName = ic.getOuterTypeName();
+                // A class is a member of this class only if the InnerClasses attribute says so.
+                // Classes belonging to a nested type (Outer$Nested$Inner) are also listed in the
+                // attribute of the outer class with '$'-prefixed names: they must not be attached
+                // twice (they are attached by the nested class itself).
+                boolean memberOfThisClass = internalTypeName.equals(outerTypeName);
+                // Anonymous and local classes have no outer_class_info_index (0 => null).
+                boolean localOrAnonymous = (outerTypeName == null) && innerTypeName.startsWith(innerTypePrefix);
 
-                if (!internalTypeName.equals(innerTypeName)) {
-                    if (internalTypeName.equals(ic.getOuterTypeName()) || innerTypeName.startsWith(innerTypePrefix)) {
+                if (!internalTypeName.equals(innerTypeName) && (memberOfThisClass || localOrAnonymous)) {
                         ClassFile innerClassFile = innerLoadClassFile(loader, innerTypeName);
                         int flags = ic.getInnerAccessFlags();
                         int length;
@@ -85,7 +92,6 @@ public class ClassFileDeserializer {
                         innerClassFile.setOuterClassFile(classFile);
                         innerClassFile.setAccessFlags(flags);
                         innerClassFiles.add(innerClassFile);
-                    }
                 }
             }
 

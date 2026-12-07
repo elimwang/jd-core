@@ -66,24 +66,36 @@ public class StringConcatenationUtil {
         StringTokenizer st = new StringTokenizer(recipe, "\u0001", true);
 
         if (st.hasMoreTokens()) {
+            DefaultList<Expression> list = parameters.isList() ? parameters.getList() : null;
+            // Index of the next parameter to consume: the first '\u0001' of the recipe may
+            // have already consumed parameters[0] below.
+            int index = 0;
             String token = st.nextToken();
-            Expression expression = token.equals("\u0001") ? createFirstStringConcatenationItem(parameters.getFirst()) : new StringConstantExpression(token);
+            Expression expression;
 
-            if (parameters.isList()) {
-                DefaultList<Expression> list = parameters.getList();
-                int index = 0;
-
-                while (st.hasMoreTokens()) {
-                    token = st.nextToken();
-                    Expression e = token.equals("\u0001") ? list.get(index++) : new StringConstantExpression(token);
-                    expression = new BinaryOperatorExpression(expression.getLineNumber(), ObjectType.TYPE_STRING, expression, "+", e, 6);
-                }
+            if (token.equals("\u0001")) {
+                expression = createFirstStringConcatenationItem(list == null ? parameters.getFirst() : list.get(index++));
             } else {
-                while (st.hasMoreTokens()) {
-                    token = st.nextToken();
-                    Expression e = token.equals("\u0001") ? parameters.getFirst() : new StringConstantExpression(token);
-                    expression = new BinaryOperatorExpression(expression.getLineNumber(), ObjectType.TYPE_STRING, expression, "+", e, 6);
+                expression = new StringConstantExpression(token);
+            }
+
+            while (st.hasMoreTokens()) {
+                token = st.nextToken();
+                Expression e;
+
+                if (token.equals("\u0001")) {
+                    if (list == null) {
+                        e = parameters.getFirst();
+                    } else if (index < list.size()) {
+                        e = list.get(index++);
+                    } else {
+                        e = parameters.getFirst();
+                    }
+                } else {
+                    e = new StringConstantExpression(token);
                 }
+
+                expression = new BinaryOperatorExpression(expression.getLineNumber(), ObjectType.TYPE_STRING, expression, "+", e, 6);
             }
 
             return expression;

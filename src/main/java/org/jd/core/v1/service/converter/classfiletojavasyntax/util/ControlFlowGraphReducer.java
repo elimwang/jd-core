@@ -626,6 +626,28 @@ public class ControlFlowGraphReducer {
             visit(v, lastSwitchCaseBasicBlock, end.getFromOffset(), ends);
         }
 
+        boolean switchFallsThrough = true;
+
+        if (defaultSC.getBasicBlock() == end) {
+            // The 'default' block is the last block of the switch, so it was taken for the merge
+            // point. When the branch ends with a jump ('break' out of the switch) instead of
+            // falling through, it is a real branch: its statements must stay inside the switch,
+            // otherwise they are emitted after the switch, where the branches which do not leave
+            // the method execute them too. This is how javac compiles a nested switch
+            // ('case 1: switch (b) { ... }').
+            BasicBlock defaultBlock = defaultSC.getBasicBlock();
+            BasicBlock merge = getBranchMergePoint(defaultBlock);
+
+            if (merge != null) {
+                // A negative index means that the branch jumps out of an already reduced switch
+                // ('SWITCH_BREAK') or out of the method ('END'): this switch ends there too
+                end = (merge.getIndex() < 0) ? SWITCH_BREAK : merge;
+                switchFallsThrough = false;
+                // The jump of the 'default' block is the 'break' of this switch
+                v.set(defaultBlock.getIndex());
+            }
+        }
+
         Set<BasicBlock> endPredecessors = end.getPredecessors();
         Iterator<BasicBlock> endPredecessorIterator = endPredecessors.iterator();
 
@@ -683,9 +705,50 @@ public class ControlFlowGraphReducer {
         // Change type
         basicBlock.setType(TYPE_SWITCH);
         basicBlock.setNext(end);
-        endPredecessors.add(basicBlock);
+
+        if (switchFallsThrough) {
+            endPredecessors.add(basicBlock);
+        }
 
         return reduced & reduce(visited, basicBlock.getNext(), jsrTargets);
+    }
+
+    /**
+     * Returns the merge point of a switch branch which ends with an explicit jump, <code>null</code>
+     * when the branch falls through into the code which follows the switch.
+     */
+    protected static BasicBlock getBranchMergePoint(BasicBlock basicBlock) {
+        // Only a plain code block can be the last block of a branch: the 'next' of a structured
+        // block ('switch', 'if', 'try') is only set when this block is reduced, and a branch which
+        // leaves the method is not the merge point of the switch
+        if (!basicBlock.matchType(TYPE_STATEMENTS | TYPE_GOTO | TYPE_GOTO_IN_TERNARY_OPERATOR)) {
+            return null;
+        }
+
+        if (basicBlock.matchType(TYPE_GOTO | TYPE_GOTO_IN_TERNARY_OPERATOR)) {
+            // The last block of the branch is a 'goto': its target is the merge point
+            return basicBlock.getNext();
+        }
+
+        BasicBlock next = basicBlock.getNext();
+
+        if ((next == null) || (next == END)) {
+            return null;
+        }
+
+        if (next == SWITCH_BREAK) {
+            // The enclosing switch already turned the 'goto' of the branch into its own 'break'
+            return next;
+        }
+
+        // The 'goto' block which follows belongs to the branch when it has a single predecessor
+        if (next.matchType(TYPE_GOTO | TYPE_GOTO_IN_TERNARY_OPERATOR) &&
+                ((next.getPredecessors() == null) || (next.getPredecessors().size() == 1))) {
+            return next.getNext();
+        }
+
+        // The branch falls through into the code which follows the switch
+        return null;
     }
 
     protected static boolean searchLoopStart(BasicBlock basicBlock, int maxOffset) {
@@ -781,12 +844,12 @@ public class ControlFlowGraphReducer {
                 if (predecessors.size() == 1) {
                     tryWithResourcesFlag = false;
                 } else {
-                    assert predecessors.size() == 2;
-
+                    // No assertion on the number of predecessors: JDK 21 adds one protected range
+                    // per component accessor when a record pattern is deconstructed, so the handler
+                    // of the generated 'try' block may have more than the usual two predecessors
                     if (tryWithResourcesBB == null) {
                         for (BasicBlock predecessor : predecessors) {
                             if (predecessor != basicBlock) {
-                                assert predecessor.getType() == TYPE_TRY_DECLARATION;
                                 tryWithResourcesBB = predecessor;
                                 break;
                             }

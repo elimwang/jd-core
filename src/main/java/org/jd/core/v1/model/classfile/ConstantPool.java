@@ -35,7 +35,19 @@ public class ConstantPool {
     }
 
     public String getConstantUtf8(int index) {
+        if (index == 0) {
+            // Index 0 is reserved by the JVM specification and used by optional
+            // attributes to mean "no value" (MethodParameters.name_index,
+            // Module.version_index, ...).
+            return null;
+        }
+
         ConstantUtf8 cutf8 = (ConstantUtf8)constants[index];
+
+        if (cutf8 == null) {
+            return null;
+        }
+
         return cutf8.getValue();
     }
 

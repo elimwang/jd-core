@@ -65,15 +65,32 @@ public class CompilerUtil {
 
         if (numericSystemJavaVersion <= 8) {
             return preferredJavaVersion;
-        } else {
-            int numericPreferredJavaVersion = parseJavaVersion(preferredJavaVersion);
-
-            if (numericPreferredJavaVersion < 6) {
-                return "1.6";
-            } else {
-                return preferredJavaVersion;
-            }
         }
+
+        int numericPreferredJavaVersion = Math.max(parseJavaVersion(preferredJavaVersion), 6);
+        int numericMinimumJavaVersion = getMinimumJavaVersion(numericSystemJavaVersion);
+
+        if (numericPreferredJavaVersion >= numericMinimumJavaVersion) {
+            return (numericPreferredJavaVersion == 6) ? "1.6" : preferredJavaVersion;
+        }
+
+        // The javac of the running JDK cannot target older releases anymore: '-source 6' was removed
+        // in JDK 12 and '-source 7' in JDK 20. Recompile with the oldest release supported by the
+        // running JDK instead of letting the compiler reject the options.
+        return Integer.toString(numericMinimumJavaVersion);
+    }
+
+    /** Returns the oldest release the javac of the running JDK can target */
+    private static int getMinimumJavaVersion(int numericSystemJavaVersion) {
+        if (numericSystemJavaVersion >= 20) {
+            // JDK 20 removed the support of '-source 7' / '-target 7'
+            return 8;
+        } else if (numericSystemJavaVersion >= 12) {
+            // JDK 12 removed the support of '-source 6' / '-target 6'
+            return 7;
+        }
+
+        return 6;
     }
 
     private static int parseJavaVersion(String javaVersion) {
